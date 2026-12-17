@@ -18,7 +18,7 @@ use ibc_relayer_types::applications::ics28_ccv::msgs::ccv_misbehaviour::MsgSubmi
 use ibc_relayer_types::core::ics02_client::client_state::ClientState;
 use ibc_relayer_types::core::ics02_client::error::Error as ClientError;
 use ibc_relayer_types::core::ics02_client::events::UpdateClient;
-use ibc_relayer_types::core::ics02_client::header::{AnyHeader, Header};
+use ibc_relayer_types::core::ics02_client::header::Header;
 use ibc_relayer_types::core::ics02_client::msgs::create_client::MsgCreateClient;
 use ibc_relayer_types::core::ics02_client::msgs::misbehaviour::MsgSubmitMisbehaviour;
 use ibc_relayer_types::core::ics02_client::msgs::update_client::MsgUpdateClient;
@@ -44,6 +44,8 @@ use crate::misbehaviour::{AnyMisbehaviour, MisbehaviourEvidence};
 use crate::telemetry;
 use crate::util::collate::CollatedIterExt;
 use crate::util::pretty::{PrettyDuration, PrettySlice};
+
+mod paired;
 
 const MAX_MISBEHAVIOUR_CHECK_DURATION: Duration = Duration::from_secs(120);
 
@@ -104,6 +106,16 @@ define_error! {
             [ RelayerError ]
             |e| {
                 format_args!("error raised while updating client on chain {0}: {1}", e.chain_id, e.description)
+            },
+
+        PairedUpdate
+            {
+                client_id: ClientId,
+                chain_id: ChainId,
+                description: String
+            }
+            |e| {
+                format_args!("native update for {} on {} failed: {}", e.client_id, e.chain_id, e.description)
             },
 
         ClientUpdateTiming
@@ -1039,15 +1051,16 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
     fn wait_for_header_validation_delay(
         &self,
         client_state: &AnyClientState,
-        header: &AnyHeader,
+        header_height: Height,
+        header_timestamp: Timestamp,
     ) -> Result<(), ForeignClientError> {
         crate::time!(
             "wait_for_header_validation_delay",
             {
                 "src_chain": self.src_chain().id(),
                 "dst_chain": self.dst_chain().id(),
-                "header_height": header.height(),
-                "header_timestamp": header.timestamp()
+                "header_height": header_height,
+                "header_timestamp": header_timestamp
             }
         );
 
@@ -1069,13 +1082,13 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             )
         })?;
 
-        if header.timestamp().after(&ts_adjusted) {
+        if header_timestamp.after(&ts_adjusted) {
             // Header would be considered in the future, wait for destination chain to
             // advance to the next height.
             warn!(
                 "src header {} is after dst latest header {} + client state drift {},\
                  wait for next height on {}",
-                header.timestamp(),
+                header_timestamp,
                 status.timestamp,
                 PrettyDuration(&client_state.max_clock_drift()),
                 self.dst_chain().id()
@@ -1108,12 +1121,12 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 )
             })?;
 
-        if header.timestamp().after(&next_ts_adjusted) {
+        if header_timestamp.after(&next_ts_adjusted) {
             // The header is still in the future
             Err(ForeignClientError::header_in_the_future(
                 self.src_chain.id(),
-                header.height(),
-                header.timestamp(),
+                header_height,
+                header_timestamp,
                 self.dst_chain.id(),
                 status.height,
                 status.timestamp,
@@ -1268,17 +1281,6 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             return Ok(vec![]);
         }
 
-        let (header, support) = self
-            .src_chain()
-            .build_header(trusted_height, target_height, client_state.clone())
-            .map_err(|e| {
-                ForeignClientError::client_update(
-                    self.dst_chain.id(),
-                    "failed building header with error".to_string(),
-                    e,
-                )
-            })?;
-
         let signer = self.dst_chain().get_signer().map_err(|e| {
             ForeignClientError::client_update(
                 self.dst_chain.id(),
@@ -1287,34 +1289,40 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             )
         })?;
 
-        self.wait_for_header_validation_delay(&client_state, &header)?;
+        let headers = match self.paired_headers(trusted_height, target_height)? {
+            Some((headers, timestamp)) => {
+                self.wait_for_header_validation_delay(&client_state, target_height, timestamp)?;
+                headers
+            }
+            None => {
+                let (header, support) = self
+                    .src_chain()
+                    .build_header(trusted_height, target_height, client_state.clone())
+                    .map_err(|e| {
+                        ForeignClientError::client_update(
+                            self.dst_chain.id(),
+                            "failed building header with error".to_string(),
+                            e,
+                        )
+                    })?;
 
-        let mut msgs = vec![];
+                self.wait_for_header_validation_delay(
+                    &client_state,
+                    header.height(),
+                    header.timestamp(),
+                )?;
+                support
+                    .into_iter()
+                    .chain([header])
+                    .map(Into::into)
+                    .collect()
+            }
+        };
 
-        for header in support {
-            debug!(
-                "building a MsgUpdateAnyClient for intermediate height {}",
-                header.height(),
-            );
-
-            msgs.push(MsgUpdateClient {
-                header: header.into(),
-                client_id: self.id.clone(),
-                signer: signer.clone(),
-            });
-        }
-
-        debug!(
-            "building a MsgUpdateAnyClient from trusted height {} to target height {}",
-            trusted_height,
-            header.height(),
-        );
-
-        msgs.push(MsgUpdateClient {
-            header: header.into(),
-            signer,
-            client_id: self.id.clone(),
-        });
+        let msgs: Vec<_> = headers
+            .into_iter()
+            .map(|header| MsgUpdateClient::new(self.id.clone(), header, signer.clone()))
+            .collect();
 
         telemetry!(
             client_updates_submitted,

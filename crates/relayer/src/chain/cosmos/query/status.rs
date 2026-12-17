@@ -1,9 +1,37 @@
 use ibc_relayer_types::core::ics24_host::identifier::ChainId;
 use ibc_relayer_types::Height;
+use serde::{Deserialize, Serialize};
 use tendermint_rpc::{Client, HttpClient, Url};
 
 use crate::chain::endpoint::ChainStatus;
 use crate::error::Error;
+
+// Hermes uses status for node identity and synchronization only. A validator's
+// public key may have a new type after the legacy Ed25519 window closes.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct StatusRequest;
+
+impl tendermint_rpc::request::RequestMessage for StatusRequest {
+    fn method(&self) -> tendermint_rpc::Method {
+        tendermint_rpc::Method::Status
+    }
+}
+
+impl tendermint_rpc::Request for StatusRequest {
+    type Response = NodeStatus;
+}
+
+impl tendermint_rpc::SimpleRequest for StatusRequest {
+    type Output = NodeStatus;
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NodeStatus {
+    pub node_info: tendermint::node::Info,
+    pub sync_info: tendermint_rpc::endpoint::status::SyncInfo,
+}
+
+impl tendermint_rpc::Response for NodeStatus {}
 
 /// Query the chain status via an RPC query.
 ///
@@ -15,7 +43,7 @@ pub async fn query_status(
     rpc_address: &Url,
 ) -> Result<ChainStatus, Error> {
     let response = rpc_client
-        .status()
+        .perform(StatusRequest)
         .await
         .map_err(|e| Error::rpc(rpc_address.clone(), e))?;
 
