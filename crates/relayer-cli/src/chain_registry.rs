@@ -168,6 +168,7 @@ where
         extension_options: Vec::new(),
         compat_mode: None,
         clear_interval: None,
+        paired_clients: BTreeMap::new(),
         excluded_sequences: ExcludedSequences::new(BTreeMap::new()),
         allow_ccq: true,
     }))

@@ -65,7 +65,6 @@ use tendermint::time::Time as TmTime;
 use tendermint_light_client::verifier::types::LightBlock as TmLightBlock;
 use tendermint_rpc::client::CompatMode;
 use tendermint_rpc::endpoint::broadcast::tx_sync::Response;
-use tendermint_rpc::endpoint::status;
 use tendermint_rpc::{Client, HttpClient, Order};
 
 use crate::account::Balance;
@@ -84,7 +83,7 @@ use crate::chain::cosmos::query::consensus_state::query_consensus_state_heights;
 use crate::chain::cosmos::query::custom::cross_chain_query_via_rpc;
 use crate::chain::cosmos::query::denom_trace::query_denom_trace;
 use crate::chain::cosmos::query::fee::query_incentivized_packet;
-use crate::chain::cosmos::query::status::query_status;
+use crate::chain::cosmos::query::status::{query_status, NodeStatus, StatusRequest};
 use crate::chain::cosmos::query::tx::{
     filter_matching_event, query_packets_from_block, query_packets_from_txs, query_txs,
 };
@@ -612,7 +611,7 @@ impl CosmosSdkChain {
     ///
     /// Returns an error if the node is still syncing and has not caught up,
     /// ie. if `sync_info.catching_up` is `true`.
-    fn chain_rpc_status(&self) -> Result<status::Response, Error> {
+    fn chain_rpc_status(&self) -> Result<NodeStatus, Error> {
         crate::time!(
             "chain_rpc_status",
             {
@@ -622,7 +621,7 @@ impl CosmosSdkChain {
         crate::telemetry!(query, self.id(), "rpc_status");
 
         let status = self
-            .block_on(self.rpc_client.status())
+            .block_on(self.rpc_client.perform(StatusRequest))
             .map_err(|e| Error::rpc(self.config.rpc_addr.clone(), e))?;
 
         if status.sync_info.catching_up {
@@ -638,7 +637,7 @@ impl CosmosSdkChain {
     /// Query the chain status of the RPC and gRPC nodes.
     ///
     /// Returns an error if any of the node is still syncing and has not caught up.
-    fn chain_status(&self) -> Result<status::Response, Error> {
+    fn chain_status(&self) -> Result<NodeStatus, Error> {
         crate::time!(
             "chain_status",
             {
@@ -2693,7 +2692,7 @@ async fn fetch_node_info(
     });
 
     rpc_client
-        .status()
+        .perform(StatusRequest)
         .await
         .map(|s| s.node_info)
         .map_err(|e| Error::rpc(config.rpc_addr.clone(), e))
@@ -2841,7 +2840,7 @@ pub async fn fetch_compat_mode(
             );
 
             let status = client
-                .status()
+                .perform(StatusRequest)
                 .await
                 .map_err(|e| Error::rpc(config.rpc_addr.clone(), e))?;
 

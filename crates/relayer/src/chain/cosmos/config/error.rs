@@ -2,10 +2,21 @@ use flex_error::define_error;
 use flex_error::TraceError;
 
 use ibc_relayer_types::core::ics02_client::trust_threshold::TrustThreshold;
-use ibc_relayer_types::core::ics24_host::identifier::ChainId;
+use ibc_relayer_types::core::ics24_host::identifier::{ChainId, ClientId};
 
 define_error! {
     Error {
+        InvalidPairedClient
+        {
+            chain_id: ChainId,
+            client_id: ClientId,
+            activation: u64
+        }
+        |e| {
+            format!("invalid paired client on {}: expected 07-tendermint-N with activation height in 2..=i64::MAX, got {} at {}",
+                e.chain_id, e.client_id, e.activation)
+        },
+
         InvalidTrustThreshold
         {
             threshold: TrustThreshold,
